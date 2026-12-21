@@ -7,6 +7,7 @@
 #   conf     - make sure /etc/dnf/automatic.conf exists
 #              (dnf5 ships it only as a sample under /usr/share)
 #   settings - enforce the [commands] settings in it
+#   other-timers - disable the timers which ignore the config (dnf4)
 #   timer    - enable the systemd timer
 
 default target MAIN
@@ -25,6 +26,13 @@ option -upgrade_type ""
 
 # Value of ID in os-release. Empty means "read /etc/os-release".
 option -distro ""
+
+# dnf4 ships three more timers (dnf-automatic-notifyonly/-download/
+# -install.timer) which override download_updates/apply_updates of the
+# config. By default they are disabled, so that $serviceName.timer and
+# the config are the only things which decide what happens.
+# Set to "no" to leave them alone.
+option -exclusive -default yes -type snit::boolean
 
 variable serviceName dnf-automatic
 
@@ -69,6 +77,19 @@ foreach key $SETTINGS {
     }
 }
 
+MAIN depends target other-timers dependsTasks package check {
+    if {!$options(-exclusive)} {
+        return [list 1 (unmanaged)]
+    }
+    set found [$self other-timers-in-use]
+    list [expr {$found eq ""}] in-use $found
+} action {
+    set opts [if {![is-in-container]} {
+        list --now
+    }]
+    RUN systemctl disable {*}$opts {*}[$self other-timers-in-use]
+}
+
 MAIN depends target timer check {
     set rc [catch {exec systemctl --quiet is-enabled [$self timer-name]}]
     list [expr {$rc == 0}]
@@ -83,6 +104,35 @@ MAIN depends target timer check {
 
 method timer-name {} {
     return $serviceName.timer
+}
+
+# Timers of the same package other than [$self timer-name].
+method other-timers {} {
+    set pattern $serviceName-*.timer
+    if {[catch {
+        exec systemctl list-unit-files --no-legend --type=timer $pattern
+    } out]} {
+        return ""
+    }
+    set result {}
+    foreach line [split $out \n] {
+        if {[string match $pattern [set unit [lindex $line 0]]]} {
+            lappend result $unit
+        }
+    }
+    set result
+}
+
+# Those which are enabled or running.
+method other-timers-in-use {} {
+    set result {}
+    foreach unit [$self other-timers] {
+        if {![catch {exec systemctl --quiet is-enabled $unit}]
+            || ![catch {exec systemctl --quiet is-active $unit}]} {
+            lappend result $unit
+        }
+    }
+    set result
 }
 
 method package-name {} {

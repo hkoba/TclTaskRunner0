@@ -1,18 +1,72 @@
 #!/usr/bin/env TclTaskRunner.tcl
 # -*- coding: utf-8; mode: tcl -*-
 
+# Enable unattended package updates on Fedora (dnf5) and CentOS Stream (dnf4).
+#
+#   package  - install the "automatic" package of the running dnf
+#   conf     - make sure /etc/dnf/automatic.conf exists
+#              (dnf5 ships it only as a sample under /usr/share)
+#   settings - enforce the [commands] settings in it
+#   timer    - enable the systemd timer
+
 default target MAIN
 
+option -file /etc/dnf/automatic.conf
+
+# Where to copy the config from when -file is missing.
+# Empty means "find it in the file list of the package".
+option -sample ""
+
+option -apply_updates yes
+
+# Empty means "leave it as is" -- except on the distributions listed
+# in $noSecurityDistros, where "default" is always enforced.
+option -upgrade_type ""
+
+# Value of ID in os-release. Empty means "read /etc/os-release".
+option -distro ""
+
 variable serviceName dnf-automatic
-variable packageName dnf5-plugin-automatic
+
+# Distributions (ID in /etc/os-release) whose repositories carry no
+# security advisories (updateinfo). There "upgrade_type = security"
+# silently finds nothing to update, forever.
+variable noSecurityDistros {centos}
+
+# Keys of the [commands] section managed by this task.
+set SETTINGS {apply_updates upgrade_type}
+variable settingKeys $SETTINGS
 
 import is-in-container from container-utils.tcl
+import {read_file write_file_raw read_shell_env_file} from utils.tcl
+
+#========================================
 
 MAIN depends target package check {
-    set rc [catch {exec rpm -q $packageName} error]
+    set rc [catch {exec rpm -q [$self package-name]} error]
     list [expr {$rc == 0}] error $error
 } action {
-    RUN dnf install -y $packageName
+    RUN dnf install -y [$self package-name]
+}
+
+MAIN depends target conf dependsTasks package check {
+    file exists $options(-file)
+} action {
+    if {[set sample [$self sample-file]] ne ""} {
+        ** $self copy-sample $sample $options(-file)
+    } else {
+        # dnf4 has no separate sample: the config itself is a
+        # %config(noreplace) file, which rpm restores when it is missing.
+        RUN dnf reinstall -y [$self package-name]
+    }
+}
+
+foreach key $SETTINGS {
+    MAIN depends target $key dependsTasks conf check {
+        $self test-setting $target
+    } action {
+        ** $self update-setting $target [dict get [$self wanted-settings] $target]
+    }
 }
 
 MAIN depends target timer check {
@@ -25,6 +79,156 @@ MAIN depends target timer check {
     RUN systemctl enable {*}$opts [$self timer-name]
 }
 
+#========================================
+
 method timer-name {} {
     return $serviceName.timer
+}
+
+method package-name {} {
+    if {[$self is-dnf5]} {
+        return dnf5-plugin-automatic
+    } else {
+        return dnf-automatic
+    }
+}
+
+method is-dnf5 {} {
+    # dnf5: "dnf5 version 5.x.y.z ...",  dnf4: "4.x.y ..."
+    regexp {^dnf5\M} [exec dnf --version 2>@1]
+}
+
+method distro {} {
+    if {$options(-distro) ne ""} {
+        return $options(-distro)
+    }
+    dict get [read_shell_env_file /etc/os-release] ID
+}
+
+# Returns the sample config shipped in the package, or "" if there is none.
+method sample-file {} {
+    if {$options(-sample) ne ""} {
+        return $options(-sample)
+    }
+    if {[catch {exec rpm -ql [$self package-name]} files]} {
+        return ""
+    }
+    foreach fn [split $files \n] {
+        if {[regexp {^/usr/share/.*/automatic\.conf$} $fn]
+            && [file exists $fn]} {
+            return $fn
+        }
+    }
+    return ""
+}
+
+# dict of key => value to be enforced. Keys which should be left
+# untouched are not included.
+method wanted-settings {} {
+    set dict [dict create]
+    foreach key $settingKeys {
+        if {$options(-$key) ne ""} {
+            dict set dict $key $options(-$key)
+        }
+    }
+    if {[$self distro] in $noSecurityDistros} {
+        dict set dict upgrade_type default
+    }
+    set dict
+}
+
+method test-setting key {
+    set wanted [$self wanted-settings]
+    if {![dict exists $wanted $key]} {
+        return [list 1 $key (unmanaged)]
+    }
+    set expect [dict get $wanted $key]
+    if {![file exists $options(-file)]} {
+        return [list 0 expect $expect error "No such file: $options(-file)"]
+    }
+    set config [ini-section [read_file $options(-file)] commands]
+    if {![dict exists $config $key]} {
+        return [list 0 expect $expect got (none)]
+    }
+    set got [dict get $config $key]
+    list [same-value $expect $got] expect $expect got $got
+}
+
+method update-setting {key value} {
+    set fn $options(-file)
+    write_file_raw $fn [ini-set [read_file $fn] commands $key $value]
+}
+
+method copy-sample {sample fn} {
+    write_file_raw $fn [strip-do-not-edit [read_file $sample]] \
+        -permissions 0o644
+}
+
+#========================================
+
+proc same-value {a b} {
+    if {[string is boolean -strict $a] && [string is boolean -strict $b]} {
+        expr {!!$a == !!$b}
+    } else {
+        string equal $a $b
+    }
+}
+
+# The dnf5 sample starts with a "managed by the package, do not edit,
+# edit /etc/dnf/automatic.conf instead" notice, which would be wrong in
+# the copy.
+proc strip-do-not-edit text {
+    if {[regexp -indices {^(?:#[^\n]*\n)+\n*} $text header]
+        && [regexp -nocase {do not edit} [string range $text {*}$header]]} {
+        string range $text [lindex $header 1]+1 end
+    } else {
+        set text
+    }
+}
+
+# key => value dict of an ini section (the last one wins, like dnf).
+proc ini-section {text section} {
+    set dict [dict create]
+    set current ""
+    foreach line [split $text \n] {
+        if {[regexp {^\s*\[([^\]]*)\]} $line -> current]} continue
+        if {$current ne $section} continue
+        if {[regexp {^\s*([\w.-]+)\s*=\s*(.*?)\s*$} $line -> key value]} {
+            dict set dict $key $value
+        }
+    }
+    set dict
+}
+
+# Returns $text with "key = value" set in $section. Comments and other
+# lines are preserved.
+proc ini-set {text section key value} {
+    set result {}
+    set current ""
+    set headerAt -1
+    set done 0
+    foreach line [split $text \n] {
+        if {[regexp {^\s*\[([^\]]*)\]} $line -> current]} {
+            if {$current eq $section && $headerAt < 0} {
+                set headerAt [llength $result]
+            }
+        } elseif {$current eq $section
+                  && [regexp {^\s*([\w.-]+)\s*=} $line -> k] && $k eq $key} {
+            if {$done} continue; # drop duplicates
+            set line "$key = $value"
+            set done 1
+        }
+        lappend result $line
+    }
+    if {!$done} {
+        if {$headerAt >= 0} {
+            set result [linsert $result $headerAt+1 "$key = $value"]
+        } else {
+            if {[lindex $result end] eq ""} {
+                set result [lrange $result 0 end-1]
+            }
+            lappend result "" "\[$section\]" "$key = $value" ""
+        }
+    }
+    join $result \n
 }

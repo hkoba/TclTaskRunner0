@@ -90,20 +90,44 @@ MAIN depends target other-timers dependsTasks package check {
     RUN systemctl disable {*}$opts {*}[$self other-timers-in-use]
 }
 
-MAIN depends target timer check {
-    set rc [catch {exec systemctl --quiet is-enabled [$self timer-name]}]
-    list [expr {$rc == 0}]
+MAIN depends target timer dependsTasks package check {
+    $self test-timer
 } action {
     set opts [if {![is-in-container]} {
         list --now
     }]
-    RUN systemctl enable {*}$opts [$self timer-name]
+    RUN systemctl enable {*}$opts [$self timer-unit]
 }
 
 #========================================
 
 method timer-name {} {
     return $serviceName.timer
+}
+
+# The real unit behind [$self timer-name].
+# On dnf5, dnf-automatic.timer is just an alias (symlink) of
+# dnf5-automatic.timer, and "systemctl is-enabled" answers "alias" with
+# exit status 0 for it, whether the real unit is enabled or not.
+method timer-unit {} {
+    set name [$self timer-name]
+    if {[catch {exec systemctl show -p Id --value $name} id] || $id eq ""} {
+        return $name
+    }
+    return $id
+}
+
+method test-timer {} {
+    set unit [$self timer-unit]
+    set enabled [systemctl-state is-enabled $unit]
+    set result [list unit $unit enabled $enabled]
+    set ok [expr {$enabled eq "enabled"}]
+    if {![is-in-container]} {
+        set active [systemctl-state is-active $unit]
+        lappend result active $active
+        set ok [expr {$ok && $active eq "active"}]
+    }
+    list $ok {*}$result
 }
 
 # Timers of the same package other than [$self timer-name].
@@ -127,8 +151,8 @@ method other-timers {} {
 method other-timers-in-use {} {
     set result {}
     foreach unit [$self other-timers] {
-        if {![catch {exec systemctl --quiet is-enabled $unit}]
-            || ![catch {exec systemctl --quiet is-active $unit}]} {
+        if {[systemctl-state is-enabled $unit] in {enabled enabled-runtime}
+            || [systemctl-state is-active $unit] eq "active"} {
             lappend result $unit
         }
     }
@@ -215,6 +239,14 @@ method copy-sample {sample fn} {
 }
 
 #========================================
+
+# The state word printed by "systemctl is-enabled/is-active". Its exit
+# status is not enough: is-enabled succeeds for "alias", "static",
+# "indirect" too.
+proc systemctl-state {verb unit} {
+    catch {exec systemctl $verb $unit 2>@1} out
+    lindex [split $out \n] 0
+}
 
 proc same-value {a b} {
     if {[string is boolean -strict $a] && [string is boolean -strict $b]} {
